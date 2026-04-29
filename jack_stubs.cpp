@@ -797,16 +797,55 @@ virtual void BufferReceived(BBuffer* b) override {
 
     size_t sizeUsed = b->SizeUsed();
     uint32 inChannels = fInput.format.u.raw_audio.channel_count;
-    if (inChannels < 1) inChannels = 2;
+    // Standard safety clamp for channel counts
+    if (inChannels < 1 || inChannels > 16) inChannels = 2;
+    
+    // --- 2. FORMAT DETECTION & CONVERSION ---
+    // Static buffer to avoid frequent heap allocations during the audio callback
+    static float _conv_buffer[8192 * 16]; 
     
     uint32 format = fInput.format.u.raw_audio.format;
-    size_t inFrames = (format == media_raw_audio_format::B_AUDIO_SHORT) ? 
-                      sizeUsed / (inChannels * 2) : sizeUsed / (inChannels * 4);
+    size_t inFrames = 0;
+    float* inData = NULL;
 
+    if (format == media_raw_audio_format::B_AUDIO_SHORT) {
+        // 16-bit Signed Integer
+        int16* shortData = (int16*)rawData;
+        inFrames = sizeUsed / (inChannels * sizeof(int16));
+        if (inFrames > 8192) inFrames = 8192;
+        
+        for (size_t i = 0; i < inFrames * inChannels; i++) {
+            _conv_buffer[i] = (float)shortData[i] * (1.0f / 32768.0f);
+        }
+        inData = _conv_buffer;
+
+    } else if (format == media_raw_audio_format::B_AUDIO_INT) {
+        // 32-bit Signed Integer (VLC style detection)
+        int32* intData = (int32*)rawData;
+        inFrames = sizeUsed / (inChannels * sizeof(int32));
+        if (inFrames > 8192) inFrames = 8192;
+        
+        for (size_t i = 0; i < inFrames * inChannels; i++) {
+            // Normalize using 2^31
+            _conv_buffer[i] = (float)intData[i] * (1.0f / 2147483648.0f);
+        }
+        inData = _conv_buffer;
+
+    } else {
+        // Fallback: Assume Float (32-bit)
+        inData = (float*)rawData;
+        inFrames = sizeUsed / (inChannels * sizeof(float));
+    }
+
+    // Final safety check on frame bounds
     if (inFrames == 0 || inFrames > 8192) {
+        if (shouldDebug && inFrames > 8192) {
+            fprintf(stderr, "[JAMin-CrashGuard] ERROR: inFrames (%zu) exceeds limit\n", inFrames);
+        }
         b->Recycle();
         return;
     }
+
 
     // --- 2. MIXER STATUS LOGGING ---
     if (shouldDebug) {
@@ -824,8 +863,8 @@ virtual void BufferReceived(BBuffer* b) override {
     float step = (float)inFrames / (float)outFrames;
 
     // Pointer check for converter
-    static float _conv_buffer[8192 * 16]; 
-    float* inData = (float*)rawData; // Assume float for simplified debug trace
+    //static float _conv_buffer[8192 * 16]; 
+    //float* inData = (float*)rawData; // Assume float for simplified debug trace
 
     if (std::isfinite(step) && step > 0.0f) {
         for (size_t i = 0; i < outFrames; i++) {
